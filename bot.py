@@ -218,20 +218,82 @@ def pair_parts(card: dict) -> list[tuple[str, str]]:
     return parts
 
 
+def esc(value: str | None) -> str:
+    return escape(str(value)) if value is not None else ""
+
+
+def get_current_card() -> tuple[str, dict] | None:
+    today = get_today_name()
+    if not today:
+        return None
+
+    cards = SCHEDULE_CACHE.get(today, [])
+    for card in cards:
+        if get_day_status(today, card["start"], card["end"]) == "current":
+            return today, card
+
+    for card in cards:
+        if get_day_status(today, card["start"], card["end"]) == "next":
+            return today, card
+
+    return None
+
+
 def render_home() -> str:
     now = datetime.now(TIMEZONE)
     today = get_today_name()
-    tomorrow = WEEKDAY_TO_DAY.get((now.weekday() + 1) % 7)
 
-    today_line = ""
-    if today:
-        today_line = f"\n<b>Сегодня:</b> {today}, {now.day} {MONTHS[now.month]}"
+    if not today:
+        return "<b>📚 Расписание 4В</b>"
 
-    return (
-        "<b>📚 Расписание 4В</b>\n"
-        "<i>Выбери день</i>"
-        f"{today_line}"
-    )
+    cards = SCHEDULE_CACHE.get(today, [])
+    current = get_current_card()
+
+    text = [
+        "<b>📚 4В</b>",
+        f"<i>{now.day} {MONTHS[now.month]} · {DAY_SHORT[today]}</i>",
+        "",
+    ]
+
+    if current:
+        _, card = current
+        status = get_day_status(today, card["start"], card["end"])
+
+        if status == "current":
+            text += [
+                "🟢 <b>Сейчас</b>",
+                f"<b>{esc(card['subject'])}</b>",
+                f"🕐 {card['start']} — {card['end']}",
+            ]
+        else:
+            mins = minutes_until(card["start"])
+            text += [
+                "⏭ <b>Ближайшее занятие</b>",
+                f"<b>{esc(card['subject'])}</b>",
+                f"🕐 {card['start']} — {card['end']}"
+                + (f" · через {mins} мин" if mins <= 60 else ""),
+            ]
+
+        meta = []
+        if card["teacher"]:
+            meta.append(f"👤 {esc(card['teacher'])}")
+        if card["room"]:
+            meta.append(f"🚪 {esc(card['room'])} каб.")
+        if meta:
+            text.append(" · ".join(meta))
+    else:
+        text += [
+            "🌿 <b>На сегодня занятий больше нет</b>",
+            "",
+            "Можно спокойно выдохнуть.",
+        ]
+
+    text += [
+        "",
+        "👇 <b>Выбери день</b>",
+    ]
+
+    return "\n".join(text)
 
 
 def render_day(day: str) -> str:
@@ -239,74 +301,97 @@ def render_day(day: str) -> str:
     today = get_today_name()
     now = datetime.now(TIMEZONE)
 
-    title = f"<b>{DAY_SHORT.get(day, day).upper()} · {day}</b>"
-    if day == today:
-        title += f"\n<i>{now.day} {MONTHS[now.month]} · сегодня</i>"
-    else:
-        title += "\n<i>расписание на этот день</i>"
+    is_today = day == today
+    date_line = (
+        f"{now.day} {MONTHS[now.month]} · сегодня"
+        if is_today
+        else "расписание на этот день"
+    )
+
+    text = [
+        f"<b>📅 {DAY_SHORT.get(day, day)} · {day}</b>",
+        f"<i>{date_line}</i>",
+        "",
+    ]
 
     if not cards:
-        return f"{title}\n\n<i>Занятий нет.</i>"
+        text.append("🌿 <i>Занятий нет.</i>")
+        return "\n".join(text)
 
-    current_index = None
-    for idx, card in enumerate(cards):
-        if get_day_status(day, card["start"], card["end"]) == "current":
-            current_index = idx
-            break
-
-    parts = [title, ""]
-    for idx, card in enumerate(cards):
+    for index, card in enumerate(cards, 1):
         status = get_day_status(day, card["start"], card["end"])
-        marker = "●" if status == "current" else "·"
-        time_line = f"<b>{card['start']} — {card['end']}</b>"
-        subject = escape(card["subject"])
-        if status == "current":
-            tag = "  <b>СЕЙЧАС</b>"
-        elif status == "next":
-            mins = minutes_until(card["start"])
-            tag = f"  <i>через {mins} мин</i>" if mins <= 60 else ""
-        else:
-            tag = ""
 
-        parts.append(f"{marker} {time_line}{tag}\n{subject}")
+        if status == "current":
+            marker = "🟢"
+            status_text = " · <b>СЕЙЧАС</b>"
+        elif status == "next":
+            marker = "🟡"
+            mins = minutes_until(card["start"])
+            status_text = f" · <i>через {mins} мин</i>" if mins <= 60 else ""
+        elif status == "done":
+            marker = "⚪"
+            status_text = ""
+        else:
+            marker = "🔵"
+            status_text = ""
+
+        text.append(
+            f"{marker} <b>{index}. {card['start']} — {card['end']}</b>{status_text}"
+        )
+        text.append(f"<b>{esc(card['subject'])}</b>")
 
         meta = []
         if card["teacher"]:
-            meta.append(escape(card["teacher"]))
+            meta.append(f"👤 {esc(card['teacher'])}")
         if card["room"]:
-            meta.append(f"{escape(card['room'])} каб.")
+            meta.append(f"🚪 {esc(card['room'])} каб.")
+
         if meta:
-            parts.append(f"<i>{' · '.join(meta)}</i>")
+            text.append("<i>" + " · ".join(meta) + "</i>")
 
-        if idx != len(cards) - 1:
-            parts.append("")
+        if index != len(cards):
+            text.append("")
 
-    summary = f"{len(cards)} занятий"
-    if current_index is not None:
-        summary += f" · сейчас занятие №{current_index + 1}"
+    text += [
+        "",
+        f"<i>Всего: {len(cards)} занятий</i>",
+    ]
 
-    parts.extend(["", f"<i>{summary}</i>"])
-    return "\n".join(parts)
+    return "\n".join(text)
 
 
 def days_keyboard() -> types.InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
+
     now = datetime.now(TIMEZONE)
     today = WEEKDAY_TO_DAY.get(now.weekday())
     tomorrow = WEEKDAY_TO_DAY.get((now.weekday() + 1) % 7)
 
+    # Самые полезные действия всегда сверху.
     if today:
-        builder.button(text=f"Сегодня · {DAY_SHORT[today]}", callback_data=f"day_{today}")
-    if tomorrow:
-        builder.button(text=f"Завтра · {DAY_SHORT[tomorrow]}", callback_data=f"day_{tomorrow}")
-
-    for day in DAYS_ORDER:
         builder.button(
-            text=f"{DAY_SHORT[day]} · {day_date_text(day)}",
+            text=f"📍 Сегодня · {DAY_SHORT[today]}",
+            callback_data=f"day_{today}",
+        )
+
+    if tomorrow:
+        builder.button(
+            text=f"➡️ Завтра · {DAY_SHORT[tomorrow]}",
+            callback_data=f"day_{tomorrow}",
+        )
+
+    # Остальные дни.
+    for day in DAYS_ORDER:
+        if day in (today, tomorrow):
+            continue
+
+        builder.button(
+            text=f"{DAY_SHORT[day]} · {day}",
             callback_data=f"day_{day}",
         )
 
-    builder.adjust(2, 2, 2, 2)
+    builder.adjust(2, 2, 2)
+
     return builder.as_markup()
 
 
@@ -314,109 +399,151 @@ def day_keyboard(day: str) -> types.InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     cards = SCHEDULE_CACHE.get(day, [])
 
-    # Каждый урок отдельной кнопкой. Нажатие открывает подробности.
+    # Каждое занятие отдельной компактной кнопкой.
     for index, card in enumerate(cards):
         status = get_day_status(day, card["start"], card["end"])
-        prefix = "● " if status == "current" else ""
-        subject = compact_subject(card["subject"])
-        label = f"{prefix}{card['start']}–{card['end']}  {subject}"
+
+        if status == "current":
+            prefix = "🟢 "
+        elif status == "next":
+            prefix = "🟡 "
+        elif status == "done":
+            prefix = "⚪ "
+        else:
+            prefix = "🔵 "
+
+        subject = compact_subject(card["subject"], 28)
+        label = f"{prefix}{card['start']}  {subject}"
+
         builder.button(
             text=label,
             callback_data=f"lesson_{day}_{index}",
         )
 
+    # Навигация между днями.
     try:
         index = DAYS_ORDER.index(day)
     except ValueError:
         index = 0
 
-    nav = []
+    nav_buttons = []
+
     if index > 0:
         builder.button(
             text=f"‹ {DAY_SHORT[DAYS_ORDER[index - 1]]}",
             callback_data=f"day_{DAYS_ORDER[index - 1]}",
         )
-        nav.append(1)
+        nav_buttons.append(1)
+
     if index < len(DAYS_ORDER) - 1:
         builder.button(
             text=f"{DAY_SHORT[DAYS_ORDER[index + 1]]} ›",
             callback_data=f"day_{DAYS_ORDER[index + 1]}",
         )
-        nav.append(1)
+        nav_buttons.append(1)
 
-    if index > 0 or index < len(DAYS_ORDER) - 1:
-        builder.adjust(*([1] * len(cards)), *(nav or []), 1)
-    else:
-        builder.adjust(*([1] * len(cards)), 1)
+    # Сначала занятия по одному в строке, затем навигация.
+    layout = [1] * len(cards)
+    if nav_buttons:
+        layout.append(len(nav_buttons))
 
-    builder.button(text="⌂ Все дни", callback_data="back_to_menu")
+    builder.adjust(*layout)
+
+    builder.row(
+        types.InlineKeyboardButton(
+            text="🏠 Главное меню",
+            callback_data="back_to_menu",
+        )
+    )
+
     return builder.as_markup()
 
 
 def render_lesson_detail(day: str, index: int) -> str:
     cards = SCHEDULE_CACHE.get(day, [])
+
     if index < 0 or index >= len(cards):
-        return "Занятие не найдено."
+        return "❌ Занятие не найдено."
 
     card = cards[index]
     status = get_day_status(day, card["start"], card["end"])
-    title = f"<b>{DAY_SHORT.get(day, day).upper()} · {day}</b>"
 
-    status_line = ""
-    if status == "current":
-        status_line = "\n<b>● СЕЙЧАС</b>"
-    elif status == "next":
-        mins = minutes_until(card["start"])
-        status_line = f"\n<i>◷ через {mins} мин</i>"
-    elif status == "done":
-        status_line = "\n<i>занятие завершено</i>"
+    status_line = {
+        "current": "🟢 <b>СЕЙЧАС</b>",
+        "next": f"🟡 <i>через {minutes_until(card['start'])} мин</i>",
+        "done": "⚪ <i>занятие завершено</i>",
+        "future": "🔵 <i>предстоящее занятие</i>",
+    }.get(status, "")
 
     text = [
-        title,
+        f"<b>📚 {DAY_SHORT.get(day, day)} · {day}</b>",
         "",
-        f"<b>{card['start']}  →  {card['end']}</b>",
+        f"<b>🕐 {card['start']} → {card['end']}</b>",
         "",
-        f"<b>{escape(card['subject'])}</b>",
+        f"<b>{esc(card['subject'])}</b>",
     ]
 
     if card["teacher"]:
-        text.append(f"\n👤 {escape(card['teacher'])}")
+        text.append(f"👤 {esc(card['teacher'])}")
+
     if card["room"]:
-        text.append(f"🚪 {escape(card['room'])} кабинет")
+        text.append(f"🚪 {esc(card['room'])} кабинет")
 
     if card["kind"] == "Пара":
-        text.extend(["", "<b>Две части:</b>"])
-        for part_no, (start, end) in enumerate(pair_parts(card), 1):
-            text.append(f"{part_no}.  <b>{start} → {end}</b>")
-    else:
-        text.append("\n<b>1 занятие</b>")
+        text += [
+            "",
+            "<b>⏱ Части пары</b>",
+        ]
 
-    text.append(status_line)
-    return "\n".join(text).strip()
+        for part_no, (start, end) in enumerate(pair_parts(card), 1):
+            text.append(f"{part_no}. {start} → {end}")
+    else:
+        text += [
+            "",
+            "📖 <i>Обычное занятие</i>",
+        ]
+
+    if status_line:
+        text += ["", status_line]
+
+    return "\n".join(text)
 
 
 def lesson_keyboard(day: str, index: int) -> types.InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     cards = SCHEDULE_CACHE.get(day, [])
 
+    # Переключение между занятиями.
+    nav = []
+
     if index > 0:
         builder.button(
             text="‹ Предыдущее",
             callback_data=f"lesson_{day}_{index - 1}",
         )
+        nav.append(1)
+
     if index < len(cards) - 1:
         builder.button(
             text="Следующее ›",
             callback_data=f"lesson_{day}_{index + 1}",
         )
+        nav.append(1)
 
-    nav_count = int(index > 0) + int(index < len(cards) - 1)
-    if nav_count == 2:
-        builder.adjust(2, 1)
-    else:
-        builder.adjust(1, 1)
+    if nav:
+        builder.adjust(len(nav))
 
-    builder.button(text="← К расписанию", callback_data=f"day_{day}")
+    builder.row(
+        types.InlineKeyboardButton(
+            text="← К расписанию",
+            callback_data=f"day_{day}",
+        ),
+        types.InlineKeyboardButton(
+            text="🏠 Меню",
+            callback_data="back_to_menu",
+        ),
+    )
+
     return builder.as_markup()
 
 
@@ -427,7 +554,7 @@ dp = Dispatcher()
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     await message.answer(
-        render_home(),
+        "👋 <b>Привет!</b>\n\n" + render_home(),
         reply_markup=days_keyboard(),
         parse_mode="HTML",
     )
