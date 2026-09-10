@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 import sys
 from datetime import datetime
 
@@ -22,20 +23,20 @@ if not TOKEN:
 SCHEDULE_FILE = "Расписание_1_полугодие_2026-2027.xlsx"
 CLASS_COLUMN = 25  # колонка 4В в таблице (0-индексация pandas)
 
-# Единое расписание звонков (с утра до вечера, без смен, 8-й урок исправлен)
+# Единое расписание звонков: номер урока -> (начало, конец)
 BELLS = {
-    1: "08:00 - 08:45",
-    2: "08:50 - 09:35",
-    3: "09:45 - 10:30",
-    4: "10:35 - 11:20",
-    5: "11:50 - 12:35",
-    6: "12:40 - 13:25",
-    7: "13:45 - 14:30",
-    8: "14:35 - 15:20",
-    9: "15:25 - 16:10",
-    10: "16:20 - 17:05",
-    11: "17:10 - 17:55",
-    12: "18:00 - 18:45",
+    1: ("08:00", "08:45"),
+    2: ("08:50", "09:35"),
+    3: ("09:45", "10:30"),
+    4: ("10:35", "11:20"),
+    5: ("11:50", "12:35"),
+    6: ("12:40", "13:25"),
+    7: ("13:45", "14:30"),
+    8: ("14:35", "15:20"),
+    9: ("15:25", "16:10"),
+    10: ("16:20", "17:05"),
+    11: ("17:10", "17:55"),
+    12: ("18:00", "18:45"),
 }
 
 # Блоки строк для каждого дня недели в таблице
@@ -60,13 +61,37 @@ WEEKDAY_TO_DAY = {
     5: "Суббота",
 }
 
+# "Предмет ... Фамилия И.О.,NNк." -> (предмет, препод, кабинет). Допускает лишние пробелы
+# перед запятой/после инициалов, встречающиеся в файле ("Репина  Н.В.,35к.").
+SUBJECT_PATTERN = re.compile(
+    r"^(?P<subject>.+?)\s+(?P<teacher>[А-ЯЁ][а-яё]+\s+[А-ЯЁ]\.\s?[А-ЯЁ]\.)\s*,\s*(?P<room>\d+)\s*к\.?\s*$"
+)
+
 # Кэш готовых текстов расписания по дням — заполняется один раз при старте,
 # дальше просто читается из памяти, без повторного обращения к Excel.
 SCHEDULE_CACHE: dict[str, str] = {}
 
 
+def parse_lesson(raw_subject: str) -> tuple[str, str | None, str | None]:
+    """Разбирает ячейку на (предмет, преподаватель, кабинет).
+
+    Если формат не распознан (например служебная запись вроде "ПРАКТИКА"),
+    возвращает исходный текст как предмет и None для препода/кабинета.
+    """
+    match = SUBJECT_PATTERN.match(raw_subject.strip())
+    if not match:
+        return raw_subject.strip(), None, None
+    return (
+        match.group("subject").strip(),
+        match.group("teacher").strip(),
+        match.group("room").strip(),
+    )
+
+
 def build_schedule_cache() -> dict[str, str]:
-    """Читает Excel ОДИН раз и заранее рендерит текст расписания для каждого дня."""
+    """Читает Excel ОДИН раз, склеивает подряд идущие одинаковые уроки в «пары»
+    и заранее рендерит готовый текст для каждого дня. Дальше бот только читает
+    этот кэш из памяти — без повторных обращений к файлу."""
     try:
         df = pd.read_excel(SCHEDULE_FILE, sheet_name=0, header=None)
     except FileNotFoundError:
@@ -80,22 +105,63 @@ def build_schedule_cache() -> dict[str, str]:
 
     for day, rows in DAY_ROWS.items():
         chunk = df.iloc[rows]
-        lessons = []
-        lesson_counter = 1
 
+        # Сначала собираем сырой список уроков по порядку: (номер, предмет, препод, кабинет)
+        raw_lessons = []
+        lesson_no = 1
         for _, row in chunk.iterrows():
-            subject = row.iloc[CLASS_COLUMN]
-            if pd.notna(subject) and str(subject).strip() not in ("", "4В"):
-                time_slot = BELLS.get(lesson_counter, "Время уточняется")
-                lessons.append(f"<b>{lesson_counter} пара ({time_slot})</b>\n📚 {subject}\n")
-                lesson_counter += 1
+            cell = row.iloc[CLASS_COLUMN]
+            if pd.notna(cell) and str(cell).strip() not in ("", "4В"):
+                subject, teacher, room = parse_lesson(str(cell))
+                raw_lessons.append((lesson_no, subject, teacher, room))
+                lesson_no += 1
 
-        if lessons:
-            cache[day] = f"📅 <b>Расписание для 4 «В» на {day}:</b>\n\n" + "\n".join(lessons)
-        else:
-            cache[day] = f"🎉 На <b>{day}</b> у 4 «В» пар нет (или выходной)!"
+        # Склеиваем два подряд идущих урока с одинаковым предметом/преподом/кабинетом в пару.
+        cards = []
+        i = 0
+        while i < len(raw_lessons):
+            no, subject, teacher, room = raw_lessons[i]
+            start, _ = BELLS.get(no, (None, None))
+
+            is_pair = False
+            if i + 1 < len(raw_lessons):
+                no2, subject2, teacher2, room2 = raw_lessons[i + 1]
+                if teacher and (subject, teacher, room) == (subject2, teacher2, room2):
+                    is_pair = True
+
+            if is_pair:
+                _, end = BELLS.get(raw_lessons[i + 1][0], (None, None))
+                cards.append(("Пара", start, end, subject, teacher, room))
+                i += 2
+            else:
+                _, end = BELLS.get(no, (None, None))
+                cards.append(("Урок", start, end, subject, teacher, room))
+                i += 1
+
+        cache[day] = render_day(day, cards)
 
     return cache
+
+
+def render_day(day: str, cards: list[tuple]) -> str:
+    if not cards:
+        return f"🎉 <b>{day}</b>\n\nУроков нет — выходной!"
+
+    blocks = [f"📅 <b>{day}</b>"]
+    for idx, (kind, start, end, subject, teacher, room) in enumerate(cards, start=1):
+        time_range = f"{start}–{end}" if start and end else "время уточняется"
+        header = f"<b>{idx}. {time_range} · {kind}</b>"
+        lines = [header, subject]
+        if teacher or room:
+            meta = []
+            if teacher:
+                meta.append(f"👤 {teacher}")
+            if room:
+                meta.append(f"🚪 {room} каб.")
+            lines.append("  ".join(meta))
+        blocks.append("\n".join(lines))
+
+    return "\n\n".join(blocks)
 
 
 def get_day_label(day: str) -> str:
@@ -147,10 +213,7 @@ dp = Dispatcher()
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     await message.answer(
-        "👋 Привет! Это удобный бот с расписанием для <b>4 «В»</b> класса.\n\n"
-        "⏰ Время идёт сплошным потоком с утра до вечера (без смен), "
-        "8-й урок исправлен (14:35–15:20).\n\n"
-        "👇 Выбери день недели:",
+        "👋 Привет! Выбери день:",
         reply_markup=days_keyboard(),
         parse_mode="HTML",
     )
@@ -170,7 +233,7 @@ async def process_day(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "back_to_menu")
 async def back_to_menu(callback: types.CallbackQuery):
     await callback.message.edit_text(
-        "👇 Выбери день недели:",
+        "👋 Привет! Выбери день:",
         reply_markup=days_keyboard(),
         parse_mode="HTML",
     )
