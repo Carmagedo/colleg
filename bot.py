@@ -1,37 +1,30 @@
 import asyncio
+import html
 import logging
 import os
 import re
 import sys
-from datetime import datetime
+from datetime import date, datetime
 
 import pandas as pd
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command
+from aiogram.types import FSInputFile
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-
-
-# =========================================================
-# НАСТРОЙКИ
-# =========================================================
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("schedule_bot")
 
+# Токен задаётся в Railway → Variables как BOT_TOKEN.
 TOKEN = os.environ.get("BOT_TOKEN")
-
 if not TOKEN:
     log.critical("Переменная окружения BOT_TOKEN не задана. Остановка.")
     sys.exit(1)
 
-
 SCHEDULE_FILE = "Расписание_1_полугодие_2026-2027.xlsx"
+START_GIF = "start.gif"
 
-
-# =========================================================
-# РАСПИСАНИЕ ЗВОНКОВ
-# =========================================================
-
+# Единое расписание звонков.
 BELLS = {
     1: ("08:00", "08:45"),
     2: ("08:50", "09:35"),
@@ -39,8 +32,6 @@ BELLS = {
     4: ("10:35", "11:20"),
     5: ("11:50", "12:35"),
     6: ("12:40", "13:25"),
-
-    # Продолжение дня
     7: ("13:45", "14:30"),
     8: ("14:35", "15:20"),
     9: ("15:25", "16:10"),
@@ -48,11 +39,6 @@ BELLS = {
     11: ("17:10", "17:55"),
     12: ("18:00", "18:45"),
 }
-
-
-# =========================================================
-# СТРОКИ ДНЕЙ В EXCEL
-# =========================================================
 
 DAY_ROWS = {
     "Понедельник": slice(8, 21),
@@ -62,64 +48,71 @@ DAY_ROWS = {
     "Пятница": slice(63, 77),
 }
 
-DAYS_ORDER = [
-    "Понедельник",
-    "Вторник",
-    "Среда",
-    "Четверг",
-    "Пятница",
-]
-
-
-# =========================================================
-# СООТВЕТСТВИЕ ДНЕЙ
-# =========================================================
-
-WEEKDAY_TO_DAY = {
-    0: "Понедельник",
-    1: "Вторник",
-    2: "Среда",
-    3: "Четверг",
-    4: "Пятница",
-}
-
-
-# =========================================================
-# РАЗБОР ПРЕДМЕТА
-# =========================================================
+DAYS_ORDER = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница"]
+WEEKDAY_TO_DAY = {i: day for i, day in enumerate(DAYS_ORDER)}
 
 SUBJECT_PATTERN = re.compile(
-    r"^(?P<subject>.+?)\s+"
-    r"(?P<teacher>[А-ЯЁ][а-яё]+\s+[А-ЯЁ]\.\s?[А-ЯЁ]\.)"
-    r"\s*,\s*"
-    r"(?P<room>\d+)"
-    r"\s*к\.?\s*$"
+    r"^(?P<subject>.+?)\s+(?P<teacher>[А-ЯЁ][а-яё]+\s+[А-ЯЁ]\.\s?[А-ЯЁ]\.)\s*,\s*(?P<room>\d+)\s*к\.?\s*$"
 )
+SLOT_LABEL_PATTERN = re.compile(r"^(\d+)(?:/(\d+))?$")
 
+# Популярные ежегодные праздники. Бот сам берёт ближайший.
+HOLIDAYS = [
+    (1, 1, "🎄", "Новый год"),
+    (1, 7, "✨", "Рождество"),
+    (2, 14, "💘", "День святого Валентина"),
+    (2, 23, "🛡️", "23 февраля"),
+    (3, 8, "🌷", "8 марта"),
+    (4, 12, "🚀", "День космонавтики"),
+    (5, 1, "🌿", "1 мая"),
+    (5, 9, "⭐", "9 мая"),
+    (6, 12, "🇷🇺", "День России"),
+    (9, 1, "🎒", "1 сентября"),
+    (10, 5, "🍎", "День учителя"),
+    (10, 31, "👻", "Хэллоуин"),
+    (11, 4, "🇷🇺", "День народного единства"),
+]
+
+DAY_PHRASES = {
+    "Понедельник": [
+        "Понедельник. Система снова запущена.",
+        "Понедельник. Неделя решила начаться без спроса.",
+    ],
+    "Вторник": [
+        "Вторник. Уже не понедельник.",
+        "Вторник. Полёт нормальный.",
+    ],
+    "Среда": [
+        "Среда. Неделя пока не победила.",
+        "Среда. Финиш уже где-то впереди.",
+    ],
+    "Четверг": [
+        "Четверг. Финиш уже виден.",
+        "Четверг. Ещё немного человеческой жизни.",
+    ],
+    "Пятница": [
+        "Пятница. Ну всё. Почти свобода.",
+        "Пятница. Можно выжить ещё один день.",
+    ],
+}
 
 SCHEDULE_CACHE: dict[str, str] = {}
 
 
-def parse_lesson(
-    raw_subject: str,
-) -> tuple[str, str | None, str | None]:
-    """
-    Разбирает ячейку Excel:
+def find_class_column(df: pd.DataFrame, class_name: str = "4В") -> int:
+    """Ищет колонку класса по строке заголовка, а не надеется на магическую цифру 25."""
+    for col in range(df.shape[1]):
+        value = str(df.iloc[8, col]).strip()
+        if value == class_name:
+            return col
+    raise ValueError(f"Колонка класса {class_name!r} не найдена в Excel.")
 
-    Предмет Фамилия И.О.,20к.
 
-    в:
-
-    предмет
-    преподаватель
-    кабинет
-    """
-
-    match = SUBJECT_PATTERN.match(raw_subject.strip())
-
+def parse_lesson(raw: str) -> tuple[str, str | None, str | None]:
+    raw = raw.strip()
+    match = SUBJECT_PATTERN.match(raw)
     if not match:
-        return raw_subject.strip(), None, None
-
+        return raw, None, None
     return (
         match.group("subject").strip(),
         match.group("teacher").strip(),
@@ -127,749 +120,341 @@ def parse_lesson(
     )
 
 
-# =========================================================
-# ПОИСК КОЛОНКИ 4В
-# =========================================================
-
-def find_class_column(
-    df: pd.DataFrame,
-    class_name: str = "4В",
-) -> int:
-
-    for row_idx in range(min(15, len(df))):
-
-        for col_idx in range(df.shape[1]):
-
-            value = df.iloc[row_idx, col_idx]
-
-            if (
-                pd.notna(value)
-                and str(value).strip() == class_name
-            ):
-                return col_idx
-
-    raise ValueError(
-        f"Колонка класса {class_name!r} не найдена в Excel."
-    )
+def extract_slot_label(row: pd.Series) -> str | None:
+    """Находит номер строки урока: 1..6, 7/1, 8/2 и т.д."""
+    for value in row.iloc[:12]:
+        if pd.isna(value):
+            continue
+        text = str(value).strip()
+        if SLOT_LABEL_PATTERN.fullmatch(text):
+            return text
+    return None
 
 
-# =========================================================
-# ПОСТРОЕНИЕ РАСПИСАНИЯ
-# =========================================================
+def label_to_slot(label: str, after_second_shift: bool) -> tuple[int | None, bool]:
+    """Переводит Excel-обозначение в единый номер урока 1..12."""
+    match = SLOT_LABEL_PATTERN.fullmatch(label)
+    if not match:
+        return None, after_second_shift
+
+    first = int(match.group(1))
+    second = match.group(2)
+
+    if first == 7 and second == 1:
+        return 7, False
+    if first == 8 and second == 2:
+        return 8, True
+
+    if after_second_shift and first in (3, 4, 5, 6):
+        return first + 6, True
+
+    if 1 <= first <= 6:
+        return first, after_second_shift
+
+    return None, after_second_shift
+
 
 def build_schedule_cache() -> dict[str, str]:
-
-    """
-    Читаем только 4В.
-
-    В Excel номера после первой части дня выглядят так:
-
-        7/1
-        8/2
-        3
-        4
-        5
-        6
-
-    Для нашего расписания это:
-
-        7/1 -> слот 7
-        8/2 -> слот 8
-        3   -> слот 9
-        4   -> слот 10
-        5   -> слот 11
-        6   -> слот 12
-
-    Смены нас не интересуют.
-    Нам нужен единый порядок с 08:00 до 18:45.
-    """
+    try:
+        df = pd.read_excel(SCHEDULE_FILE, sheet_name=0, header=None)
+    except FileNotFoundError:
+        log.critical("Файл расписания '%s' не найден рядом с bot.py.", SCHEDULE_FILE)
+        sys.exit(1)
+    except Exception:
+        log.critical("Не удалось прочитать Excel.", exc_info=True)
+        sys.exit(1)
 
     try:
-
-        df = pd.read_excel(
-            SCHEDULE_FILE,
-            sheet_name=0,
-            header=None,
-        )
-
-        class_column = find_class_column(
-            df,
-            "4В",
-        )
-
-    except FileNotFoundError:
-
-        log.critical(
-            "Файл расписания '%s' не найден рядом с bot.py.",
-            SCHEDULE_FILE,
-        )
-
+        class_column = find_class_column(df, "4В")
+    except ValueError as exc:
+        log.critical(str(exc))
         sys.exit(1)
-
-    except Exception:
-
-        log.critical(
-            "Не удалось прочитать файл расписания.",
-            exc_info=True,
-        )
-
-        sys.exit(1)
-
 
     cache: dict[str, str] = {}
 
-
-    # =====================================================
-    # КАЖДЫЙ ДЕНЬ
-    # =====================================================
-
     for day, rows in DAY_ROWS.items():
+        chunk = df.iloc[rows]
+        slots: dict[int, tuple[str, str | None, str | None]] = {}
+        after_second_shift = False
 
-        lessons: dict[
-            int,
-            tuple[str, str | None, str | None]
-        ] = {}
-
-        second_shift = False
-
-
-        # -------------------------------------------------
-        # Читаем строки Excel
-        # -------------------------------------------------
-
-        for _, row in df.iloc[rows].iterrows():
-
-            raw_label = row.iloc[1]
-
-            if pd.isna(raw_label):
+        for _, row in chunk.iterrows():
+            label = extract_slot_label(row)
+            if not label:
                 continue
 
-
-            label = str(raw_label).strip()
-
-
-            # ---------------------------------------------
-            # 7/1
-            # ---------------------------------------------
-
-            if label == "7/1":
-
-                slot = 7
-                second_shift = True
-
-
-            # ---------------------------------------------
-            # 8/2
-            # ---------------------------------------------
-
-            elif label == "8/2":
-
-                slot = 8
-                second_shift = True
-
-
-            # ---------------------------------------------
-            # Обычные 1-6
-            # ---------------------------------------------
-
-            elif label in {
-                "1",
-                "2",
-                "3",
-                "4",
-                "5",
-                "6",
-            }:
-
-                number = int(label)
-
-                # После 7/1 и 8/2
-                # номера 3-6 продолжают день.
-                if (
-                    second_shift
-                    and number >= 3
-                ):
-
-                    slot = number + 6
-
-                else:
-
-                    slot = number
-
-
-            else:
-
+            slot, after_second_shift = label_to_slot(label, after_second_shift)
+            if slot is None:
                 continue
-
-
-            # -------------------------------------------------
-            # Предмет 4В
-            # -------------------------------------------------
 
             cell = row.iloc[class_column]
+            if pd.isna(cell) or str(cell).strip() in ("", "4В"):
+                continue
 
-            if (
-                pd.notna(cell)
-                and str(cell).strip()
-                not in ("", "4В")
-            ):
-
-                lessons[slot] = parse_lesson(
-                    str(cell)
-                )
-
-
-        # =====================================================
-        # ФОРМИРУЕМ КАРТОЧКИ УРОКОВ
-        # =====================================================
+            subject, teacher, room = parse_lesson(str(cell))
+            slots[slot] = (subject, teacher, room)
 
         cards = []
-
         slot = 1
 
-
         while slot <= 12:
-
-
-            # -------------------------------------------------
-            # Пустой слот
-            # -------------------------------------------------
-
-            if slot not in lessons:
-
-                # Особый случай:
-                #
-                # 7/1 заполнен
-                # 8/2 пустой
-                #
-                # В таблице это означает,
-                # что предмет занимает оба временных слота.
-                #
-                # Получаем:
-                #
-                # 13:45–15:20 · Пара
-
-                if (
-                    slot == 8
-                    and 7 in lessons
-                    and 8 not in lessons
-                ):
-
-                    subject, teacher, room = lessons[7]
-
-                    start = BELLS[7][0]
-                    end = BELLS[8][1]
-
-                    cards.append(
-                        (
-                            "Пара",
-                            start,
-                            end,
-                            subject,
-                            teacher,
-                            room,
-                        )
-                    )
-
+            lesson = slots.get(slot)
+            if lesson is None:
                 slot += 1
                 continue
 
+            subject, teacher, room = lesson
 
-            # -------------------------------------------------
-            # Текущий урок
-            # -------------------------------------------------
+            # Практика занимает часть дня, поэтому показываем только "Практика".
+            if "практик" in subject.lower():
+                cards.append(("Практика", None, None, "Практика", None, None))
+                slot += 1
+                continue
 
-            subject, teacher, room = lessons[slot]
+            # Особенность Excel: 7/1 может быть заполнен, а 8/2 пуст.
+            # Для 4В это всё равно одна пара 13:45–15:20.
+            if slot == 7 and slots.get(8) is None:
+                cards.append(("Пара", BELLS[7][0], BELLS[8][1], subject, teacher, room))
+                slot += 2
+                continue
 
-            start, end = BELLS[slot]
-
-
-            # -------------------------------------------------
-            # Проверяем следующий слот
-            # -------------------------------------------------
-
-            if slot + 1 in lessons:
-
-                subject2, teacher2, room2 = lessons[
-                    slot + 1
-                ]
-
-
-                # Если два соседних временных слота
-                # имеют одинаковые предмет/преподавателя/кабинет,
-                # это одна пара.
-
-                if (
-                    subject,
-                    teacher,
-                    room,
-                ) == (
-                    subject2,
-                    teacher2,
-                    room2,
-                ):
-
-                    cards.append(
-                        (
-                            "Пара",
-                            start,
-                            BELLS[slot + 1][1],
-                            subject,
-                            teacher,
-                            room,
-                        )
-                    )
-
-                    slot += 2
-                    continue
-
-
-            # -------------------------------------------------
-            # Специальный случай 7/1 + 8/2
-            # -------------------------------------------------
-
-            if (
-                slot == 7
-                and 8 not in lessons
-            ):
-
+            next_lesson = slots.get(slot + 1)
+            if next_lesson is not None and next_lesson == lesson:
                 cards.append(
                     (
                         "Пара",
-                        start,
-                        BELLS[8][1],
+                        BELLS[slot][0],
+                        BELLS[slot + 1][1],
                         subject,
                         teacher,
                         room,
                     )
                 )
-
                 slot += 2
                 continue
-
-
-            # -------------------------------------------------
-            # Обычный урок
-            # -------------------------------------------------
 
             cards.append(
                 (
                     "Урок",
-                    start,
-                    end,
+                    BELLS[slot][0],
+                    BELLS[slot][1],
                     subject,
                     teacher,
                     room,
                 )
             )
-
             slot += 1
 
-
-        # -----------------------------------------------------
-        # Готовый текст дня
-        # -----------------------------------------------------
-
-        cache[day] = render_day(
-            day,
-            cards,
-        )
-
+        cache[day] = render_day(day, cards)
 
     return cache
 
 
-# =========================================================
-# ОФОРМЛЕНИЕ РАСПИСАНИЯ
-# =========================================================
-
-def render_day(
-    day: str,
-    cards: list[tuple],
-) -> str:
-
+def render_day(day: str, cards: list[tuple]) -> str:
     if not cards:
+        return f"<b>{html.escape(day)}</b>\n\nУроков нет — выходной!"
 
-        return (
-            f"<b>{day}</b>\n\n"
-            "Уроков нет — выходной!"
-        )
+    blocks = [f"<b>{html.escape(day)}</b>"]
 
+    for idx, (kind, start, end, subject, teacher, room) in enumerate(cards, start=1):
+        if kind == "Практика":
+            blocks.append("<blockquote><b>Практика</b></blockquote>")
+            continue
 
-    blocks = [
-        f"<b>{day}</b>"
-    ]
-
-
-    for idx, (
-        kind,
-        start,
-        end,
-        subject,
-        teacher,
-        room,
-    ) in enumerate(
-        cards,
-        start=1,
-    ):
-
-
-        time_range = (
-            f"{start}–{end}"
-            if start and end
-            else "время уточняется"
-        )
-
-
-        header = (
-            f"<b>{idx}. "
-            f"{time_range} · {kind}</b>"
-        )
-
-
+        time_range = f"{start}–{end}"
         lines = [
-            header,
-            subject,
+            f"<b>{idx}. {time_range} · {kind}</b>",
+            html.escape(subject),
         ]
 
-
         if teacher or room:
-
             meta = []
-
             if teacher:
-                meta.append(teacher)
-
+                meta.append(html.escape(teacher))
             if room:
-                meta.append(
-                    f"каб. {room}"
-                )
+                meta.append(f"каб. {html.escape(room)}")
+            lines.append(" · ".join(meta))
 
-            lines.append(
-                " · ".join(meta)
-            )
-
-
-        blocks.append(
-            "<blockquote>"
-            + "\n".join(lines)
-            + "</blockquote>"
-        )
-
+        blocks.append("<blockquote>" + "\n".join(lines) + "</blockquote>")
 
     return "\n\n".join(blocks)
 
 
-# =========================================================
-# ГЛАВНОЕ МЕНЮ
-# =========================================================
+def next_holiday(today: date | None = None):
+    today = today or date.today()
+    candidates = []
 
-def main_keyboard() -> types.InlineKeyboardMarkup:
+    for month, day, icon, name in HOLIDAYS:
+        year = today.year
+        holiday_date = date(year, month, day)
+        if holiday_date < today:
+            holiday_date = date(year + 1, month, day)
+        candidates.append((holiday_date, icon, name))
 
+    return min(candidates, key=lambda item: item[0])
+
+
+def days_until(target: date, today: date | None = None) -> int:
+    today = today or date.today()
+    return (target - today).days
+
+
+def get_day_phrase(day_name: str) -> str:
+    phrases = DAY_PHRASES.get(day_name)
+    if not phrases:
+        return "Расписание готово."
+
+    # Выбираем фразу по дню месяца, чтобы она менялась, но не прыгала случайно.
+    return phrases[date.today().day % len(phrases)]
+
+
+def start_text() -> str:
+    today = date.today()
+    day_name = WEEKDAY_TO_DAY.get(today.weekday())
+    weekday = today.strftime("%A")
+
+    # Названия дней явно задаём на русском, чтобы серверная локаль не влияла.
+    weekday_ru = {
+        0: "Понедельник",
+        1: "Вторник",
+        2: "Среда",
+        3: "Четверг",
+        4: "Пятница",
+        5: "Суббота",
+        6: "Воскресенье",
+    }[today.weekday()]
+
+    holiday_date, icon, holiday_name = next_holiday(today)
+    remaining = days_until(holiday_date, today)
+
+    if remaining == 0:
+        holiday_line = f"{icon} <b>{html.escape(holiday_name)}</b> — сегодня"
+    elif remaining == 1:
+        holiday_line = f"{icon} <b>{html.escape(holiday_name)}</b> — завтра"
+    else:
+        holiday_line = f"{icon} <b>{html.escape(holiday_name)}</b> — через {remaining} дней"
+
+    return (
+        f"<b>{today.strftime('%d.%m.%Y')} · {weekday_ru}</b>\n\n"
+        f"{holiday_line}\n\n"
+        f"{html.escape(get_day_phrase(day_name or ''))}"
+    )
+
+
+def menu_keyboard() -> types.InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
 
-
-    today_name = WEEKDAY_TO_DAY.get(
-        datetime.now().weekday()
-    )
-
-    tomorrow_name = WEEKDAY_TO_DAY.get(
-        (
-            datetime.now().weekday() + 1
-        ) % 7
-    )
-
-
-    # =====================================================
-    # ВСЁ СТРОГО ОДНИМ СТОЛБИКОМ
-    # =====================================================
-
-    builder.button(
-        text="☀️ Сегодня",
-        callback_data=(
-            f"quick_today:"
-            f"{today_name or 'none'}"
-        ),
-    )
-
-
-    builder.button(
-        text="🌙 Завтра",
-        callback_data=(
-            f"quick_tomorrow:"
-            f"{tomorrow_name or 'none'}"
-        ),
-    )
-
-
-    builder.button(
-        text="🔔 Звонки",
-        callback_data="bells",
-    )
-
+    builder.button(text="☀️ Сегодня", callback_data="quick_today")
+    builder.button(text="🌙 Завтра", callback_data="quick_tomorrow")
+    builder.button(text="🔔 Звонки", callback_data="bells")
 
     for day in DAYS_ORDER:
+        builder.button(text=day, callback_data=f"day_{day}")
 
-        builder.button(
-            text=day,
-            callback_data=f"day_{day}",
-        )
-
-
-    # Один столбец
+    # Всё строго вертикально.
     builder.adjust(1)
-
-
     return builder.as_markup()
 
-
-# =========================================================
-# КНОПКА НАЗАД
-# =========================================================
 
 def back_keyboard() -> types.InlineKeyboardMarkup:
-
     builder = InlineKeyboardBuilder()
-
-    builder.button(
-        text="🔙 Назад",
-        callback_data="back_to_menu",
-    )
-
+    builder.button(text="🔙 Назад", callback_data="back_to_menu")
     return builder.as_markup()
 
 
-# =========================================================
-# ЗВОНКИ
-# =========================================================
-
 def render_bells() -> str:
-
-    blocks = [
-        "<b>🔔 Расписание звонков</b>"
-    ]
-
-
-    for number, (
-        start,
-        end,
-    ) in BELLS.items():
-
-        blocks.append(
-            "<blockquote>"
-            f"<b>{number}. "
-            f"{start}–{end}</b>"
-            "</blockquote>"
-        )
-
-
+    blocks = ["<b>🔔 Расписание звонков</b>"]
+    for number, (start, end) in BELLS.items():
+        blocks.append(f"<blockquote><b>{number}. {start}–{end}</b></blockquote>")
     return "\n\n".join(blocks)
 
 
-# =========================================================
-# TELEGRAM
-# =========================================================
-
-bot = Bot(
-    token=TOKEN
-)
-
+bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
 
-# =========================================================
-# /start
-# =========================================================
+async def send_start(message: types.Message):
+    # Сначала дата/праздник, затем GIF. Если GIF не найден, бот всё равно запускается.
+    await message.answer(start_text(), reply_markup=menu_keyboard(), parse_mode="HTML")
+
+    if os.path.exists(START_GIF):
+        try:
+            await message.answer_animation(FSInputFile(START_GIF))
+        except Exception:
+            log.exception("Не удалось отправить стартовую GIF.")
+
 
 @dp.message(Command("start"))
-async def cmd_start(
-    message: types.Message,
-):
-
-    await message.answer(
-        "📚",
-        reply_markup=main_keyboard(),
-        parse_mode="HTML",
-    )
+async def cmd_start(message: types.Message):
+    await send_start(message)
 
 
-# =========================================================
-# ЗВОНКИ
-# =========================================================
-
-@dp.callback_query(
-    F.data == "bells"
-)
-async def process_bells(
-    callback: types.CallbackQuery,
-):
-
-    await callback.message.edit_text(
-        render_bells(),
-        reply_markup=back_keyboard(),
-        parse_mode="HTML",
-    )
-
-    await callback.answer()
-
-
-# =========================================================
-# СЕГОДНЯ
-# =========================================================
-
-@dp.callback_query(
-    F.data.startswith("quick_today:")
-)
-async def process_today(
-    callback: types.CallbackQuery,
-):
-
-    day = callback.data.split(
-        ":",
-        1,
-    )[1]
-
-
-    if day == "none":
-
-        text = (
-            "<b>☀️ Сегодня</b>\n\n"
-            "Сегодня занятий по расписанию нет."
-        )
-
+@dp.callback_query(F.data == "quick_today")
+async def quick_today(callback: types.CallbackQuery):
+    day = WEEKDAY_TO_DAY.get(datetime.now().weekday())
+    if day is None:
+        text = "Сегодня занятий по расписанию нет."
+        await callback.message.edit_text(text, reply_markup=back_keyboard())
     else:
-
-        text = SCHEDULE_CACHE.get(
-            day,
-            (
-                "<b>☀️ Сегодня</b>\n\n"
-                "Сегодня занятий по расписанию нет."
-            ),
+        await callback.message.edit_text(
+            SCHEDULE_CACHE.get(day, "Расписание не найдено."),
+            reply_markup=back_keyboard(),
+            parse_mode="HTML",
         )
-
-
-    await callback.message.edit_text(
-        text,
-        reply_markup=back_keyboard(),
-        parse_mode="HTML",
-    )
-
     await callback.answer()
 
 
-# =========================================================
-# ЗАВТРА
-# =========================================================
-
-@dp.callback_query(
-    F.data.startswith("quick_tomorrow:")
-)
-async def process_tomorrow(
-    callback: types.CallbackQuery,
-):
-
-    day = callback.data.split(
-        ":",
-        1,
-    )[1]
-
-
-    if day == "none":
-
-        text = (
-            "<b>🌙 Завтра</b>\n\n"
-            "Завтра занятий по расписанию нет."
-        )
-
+@dp.callback_query(F.data == "quick_tomorrow")
+async def quick_tomorrow(callback: types.CallbackQuery):
+    tomorrow_weekday = (datetime.now().weekday() + 1) % 7
+    day = WEEKDAY_TO_DAY.get(tomorrow_weekday)
+    if day is None:
+        text = "Завтра занятий по расписанию нет."
+        await callback.message.edit_text(text, reply_markup=back_keyboard())
     else:
-
-        text = SCHEDULE_CACHE.get(
-            day,
-            (
-                "<b>🌙 Завтра</b>\n\n"
-                "Завтра занятий по расписанию нет."
-            ),
+        await callback.message.edit_text(
+            SCHEDULE_CACHE.get(day, "Расписание не найдено."),
+            reply_markup=back_keyboard(),
+            parse_mode="HTML",
         )
-
-
-    await callback.message.edit_text(
-        text,
-        reply_markup=back_keyboard(),
-        parse_mode="HTML",
-    )
-
     await callback.answer()
 
 
-# =========================================================
-# ДЕНЬ НЕДЕЛИ
-# =========================================================
-
-@dp.callback_query(
-    F.data.startswith("day_")
-)
-async def process_day(
-    callback: types.CallbackQuery,
-):
-
-    day = callback.data.split(
-        "_",
-        1,
-    )[1]
-
-
-    schedule_text = SCHEDULE_CACHE.get(
-        day,
-        "День не найден.",
+@dp.callback_query(F.data == "bells")
+async def bells(callback: types.CallbackQuery):
+    await callback.message.edit_text(
+        render_bells(), reply_markup=back_keyboard(), parse_mode="HTML"
     )
+    await callback.answer()
 
+
+@dp.callback_query(F.data.startswith("day_"))
+async def process_day(callback: types.CallbackQuery):
+    day = callback.data.split("_", 1)[1]
+    schedule_text = SCHEDULE_CACHE.get(day, "День не найден.")
 
     await callback.message.edit_text(
         schedule_text,
         reply_markup=back_keyboard(),
         parse_mode="HTML",
     )
-
     await callback.answer()
 
 
-# =========================================================
-# НАЗАД
-# =========================================================
-
-@dp.callback_query(
-    F.data == "back_to_menu"
-)
-async def back_to_menu(
-    callback: types.CallbackQuery,
-):
-
+@dp.callback_query(F.data == "back_to_menu")
+async def back_to_menu(callback: types.CallbackQuery):
     await callback.message.edit_text(
-        "📚",
-        reply_markup=main_keyboard(),
+        start_text(),
+        reply_markup=menu_keyboard(),
         parse_mode="HTML",
     )
-
     await callback.answer()
 
 
-# =========================================================
-# ЗАПУСК
-# =========================================================
-
 async def main():
-
     global SCHEDULE_CACHE
-
     SCHEDULE_CACHE = build_schedule_cache()
-
-    log.info(
-        "Расписание загружено и закэшировано для всех дней."
-    )
-
-    await dp.start_polling(
-        bot
-    )
+    log.info("Расписание 4В загружено и закэшировано.")
+    await dp.start_polling(bot)
 
 
 if __name__ == "__main__":
