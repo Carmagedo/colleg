@@ -398,11 +398,14 @@ async def render_start_info() -> str:
 
     weather = await get_weather()
 
+    # Компактное оформление стартового сообщения:
+    # дата — заголовок, погода — отдельный визуальный блок,
+    # праздник — акцент, фраза — лёгкое завершение.
     return (
         f"<b>{now:%d.%m.%Y} · {weekdays[now.weekday()]}</b>\n\n"
-        f"{weather}\n\n"
-        f"{holiday_line}\n\n"
-        f"{START_PHRASES[now.weekday()]}"
+        f"<blockquote>{weather}</blockquote>\n"
+        f"🍎 <b>{holiday_line}</b>\n\n"
+        f"<i>{START_PHRASES[now.weekday()]}</i>"
     )
 
 
