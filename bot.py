@@ -39,6 +39,23 @@ BELLS = {
     12: ("18:00", "18:45"),
 }
 
+# Красивое отдельное отображение расписания звонков.
+BELLS_TEXT = """🔔 <b>Расписание звонков</b>
+
+<blockquote><b>1. 08:00–08:45</b></blockquote>
+<blockquote><b>2. 08:50–09:35</b></blockquote>
+<blockquote><b>3. 09:45–10:30</b></blockquote>
+<blockquote><b>4. 10:35–11:20</b></blockquote>
+<blockquote><b>5. 11:50–12:35</b></blockquote>
+<blockquote><b>6. 12:40–13:25</b></blockquote>
+<blockquote><b>7. 13:45–14:30</b></blockquote>
+<blockquote><b>8. 14:35–15:20</b></blockquote>
+<blockquote><b>9. 15:25–16:10</b></blockquote>
+<blockquote><b>10. 16:20–17:05</b></blockquote>
+<blockquote><b>11. 17:10–17:55</b></blockquote>
+<blockquote><b>12. 18:00–18:45</b></blockquote>"""
+
+
 # Блоки строк для каждого дня недели в таблице
 DAY_ROWS = {
     "Понедельник": slice(8, 21),
@@ -49,7 +66,7 @@ DAY_ROWS = {
     "Суббота": slice(77, 91),
 }
 
-DAYS_ORDER = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота"]
+DAYS_ORDER = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница"]
 
 # python's weekday(): Monday=0 ... Sunday=6. Воскресенье в расписании отсутствует (выходной).
 WEEKDAY_TO_DAY = {
@@ -182,29 +199,25 @@ def days_keyboard() -> types.InlineKeyboardMarkup:
     today_name = WEEKDAY_TO_DAY.get(datetime.now().weekday())
     tomorrow_name = WEEKDAY_TO_DAY.get((datetime.now().weekday() + 1) % 7)
 
-    # Быстрые кнопки сверху, если сегодня/завтра — учебный день
+    # Верхняя строка: самые нужные кнопки.
     if today_name:
         builder.button(text="☀️ Сегодня", callback_data=f"day_{today_name}")
     if tomorrow_name:
         builder.button(text="🌙 Завтра", callback_data=f"day_{tomorrow_name}")
+    builder.button(text="🔔 Звонки", callback_data="bells")
 
+    # Ниже обычный выбор дня.
     for day in DAYS_ORDER:
         builder.button(text=day, callback_data=f"day_{day}")
 
-    # Первая строка — 2 быстрые кнопки (если есть), дальше дни по 2 в ряд
-    sizes = []
-    if today_name:
-        sizes.append(1)
-    if tomorrow_name:
-        sizes.append(1)
-    sizes += [2] * ((len(DAYS_ORDER) + 1) // 2)
-    builder.adjust(*sizes)
+    # Верх: 3 кнопки. Дни: по 2 в ряд.
+    builder.adjust(3, 2, 2, 1)
     return builder.as_markup()
 
 
 def back_keyboard() -> types.InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
-    builder.button(text="🔙 Назад к дням", callback_data="back_to_menu")
+    builder.button(text="🔙 Назад к расписанию", callback_data="back_to_menu")
     return builder.as_markup()
 
 
@@ -228,6 +241,16 @@ async def process_day(callback: types.CallbackQuery):
 
     await callback.message.edit_text(
         schedule_text, reply_markup=back_keyboard(), parse_mode="HTML"
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "bells")
+async def process_bells(callback: types.CallbackQuery):
+    await callback.message.edit_text(
+        BELLS_TEXT,
+        reply_markup=back_keyboard(),
+        parse_mode="HTML",
     )
     await callback.answer()
 
