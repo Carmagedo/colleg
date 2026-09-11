@@ -404,7 +404,7 @@ async def render_start_info() -> str:
     return (
         f"<b>{now:%d.%m.%Y} · {weekdays[now.weekday()]}</b>\n\n"
         f"<blockquote>{weather}</blockquote>\n"
-        f"🍎 <b>{holiday_line}</b>\n\n"
+        f"🍎 <b>{holiday_line}</b> 🍎\n\n"
         f"<i>{START_PHRASES[now.weekday()]}</i>"
     )
 
