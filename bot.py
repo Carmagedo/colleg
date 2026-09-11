@@ -1,8 +1,11 @@
 import asyncio
 import logging
 import os
+import json
 import re
 import sys
+import urllib.parse
+import urllib.request
 from datetime import datetime
 
 import openpyxl
@@ -22,6 +25,11 @@ if not TOKEN:
 SCHEDULE_FILE = "Расписание_1_полугодие_2026-2027.xlsx"
 START_GIF = "start.gif"
 START_STICKER = "sticker.webm"
+
+# Погода для Усмани. Запрашивается с Open-Meteo без дополнительного API-ключа.
+WEATHER_LATITUDE = 52.0445
+WEATHER_LONGITUDE = 39.7330
+WEATHER_TIMEZONE = "Europe/Moscow"
 
 # В Excel номера уроков находятся в колонке W (0-based = 22),
 # а расписание 4В находится в колонке Z (0-based = 25).
@@ -303,6 +311,66 @@ START_PHRASES = {
 }
 
 
+WEATHER_CODES = {
+    0: "☀️ Ясно",
+    1: "🌤 Преимущественно ясно",
+    2: "⛅ Переменная облачность",
+    3: "☁️ Пасмурно",
+    45: "🌫 Туман",
+    48: "🌫 Инейный туман",
+    51: "🌦 Лёгкая морось",
+    53: "🌦 Морось",
+    55: "🌧 Сильная морось",
+    61: "🌦 Небольшой дождь",
+    63: "🌧 Дождь",
+    65: "🌧 Сильный дождь",
+    71: "🌨 Небольшой снег",
+    73: "❄️ Снег",
+    75: "❄️ Сильный снег",
+    80: "🌦 Ливневый дождь",
+    81: "🌧 Ливень",
+    82: "⛈ Сильный ливень",
+    95: "⛈ Гроза",
+    96: "⛈ Гроза с градом",
+    99: "⛈ Сильная гроза с градом",
+}
+
+
+def get_weather_sync() -> str:
+    """Возвращает одну компактную строку с текущей погодой."""
+    params = urllib.parse.urlencode({
+        "latitude": WEATHER_LATITUDE,
+        "longitude": WEATHER_LONGITUDE,
+        "current": "temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code",
+        "timezone": WEATHER_TIMEZONE,
+    })
+    url = f"https://api.open-meteo.com/v1/forecast?{params}"
+
+    try:
+        request = urllib.request.Request(
+            url,
+            headers={"User-Agent": "4V-Schedule-Bot/1.0"},
+        )
+        with urllib.request.urlopen(request, timeout=3) as response:
+            data = json.loads(response.read().decode("utf-8"))
+
+        current = data["current"]
+        temp = round(float(current["temperature_2m"]))
+        humidity = round(float(current["relative_humidity_2m"]))
+        wind = round(float(current["wind_speed_10m"]))
+        code = int(current["weather_code"])
+        condition = WEATHER_CODES.get(code, "🌡 Погода обновляется")
+
+        return f"{condition} · {temp:+d}°C · 💨 {wind} м/с · 💧 {humidity}%"
+    except Exception:
+        log.warning("Не удалось получить погоду.", exc_info=True)
+        return "🌤 Погода временно недоступна"
+
+
+async def get_weather() -> str:
+    return await asyncio.to_thread(get_weather_sync)
+
+
 def nearest_holiday(now: datetime):
     candidates = []
     for year in (now.year, now.year + 1):
@@ -314,7 +382,7 @@ def nearest_holiday(now: datetime):
     return title, (holiday_date.date() - now.date()).days
 
 
-def render_start_info() -> str:
+async def render_start_info() -> str:
     now = datetime.now()
     weekdays = [
         "Понедельник", "Вторник", "Среда", "Четверг",
@@ -328,8 +396,11 @@ def render_start_info() -> str:
     else:
         holiday_line = f"{holiday} — через {days} дн."
 
+    weather = await get_weather()
+
     return (
         f"<b>{now:%d.%m.%Y} · {weekdays[now.weekday()]}</b>\n\n"
+        f"{weather}\n\n"
         f"{holiday_line}\n\n"
         f"{START_PHRASES[now.weekday()]}"
     )
@@ -345,7 +416,8 @@ def main_keyboard():
     builder.button(text="🔔 Звонки", callback_data="bells")
     for day in DAYS_ORDER:
         builder.button(text=day, callback_data=f"day_{day}")
-    builder.adjust(1, 1, 1, 1, 1, 1, 1, 1)
+    # Компактное меню: Сегодня/Завтра рядом, затем звонки и дни по два в ряд.
+    builder.adjust(2, 1, 2, 2, 1)
     return builder.as_markup()
 
 
@@ -379,7 +451,7 @@ async def cmd_start(message: types.Message):
         # Запасной вариант, если стикера рядом нет.
         await message.answer_animation(FSInputFile(START_GIF))
 
-    await message.answer(render_start_info(), reply_markup=main_keyboard(), parse_mode="HTML")
+    await message.answer(await render_start_info(), reply_markup=main_keyboard(), parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "bells")
@@ -426,7 +498,7 @@ async def process_day(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "back_to_menu")
 async def back_to_menu(callback: types.CallbackQuery):
     await callback.message.edit_text(
-        render_start_info(), reply_markup=main_keyboard(), parse_mode="HTML"
+        await render_start_info(), reply_markup=main_keyboard(), parse_mode="HTML"
     )
     await callback.answer()
 
