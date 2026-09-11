@@ -39,23 +39,6 @@ BELLS = {
     12: ("18:00", "18:45"),
 }
 
-# Красивое отдельное отображение расписания звонков.
-BELLS_TEXT = """🔔 <b>Расписание звонков</b>
-
-<blockquote><b>1. 08:00–08:45</b></blockquote>
-<blockquote><b>2. 08:50–09:35</b></blockquote>
-<blockquote><b>3. 09:45–10:30</b></blockquote>
-<blockquote><b>4. 10:35–11:20</b></blockquote>
-<blockquote><b>5. 11:50–12:35</b></blockquote>
-<blockquote><b>6. 12:40–13:25</b></blockquote>
-<blockquote><b>7. 13:45–14:30</b></blockquote>
-<blockquote><b>8. 14:35–15:20</b></blockquote>
-<blockquote><b>9. 15:25–16:10</b></blockquote>
-<blockquote><b>10. 16:20–17:05</b></blockquote>
-<blockquote><b>11. 17:10–17:55</b></blockquote>
-<blockquote><b>12. 18:00–18:45</b></blockquote>"""
-
-
 # Блоки строк для каждого дня недели в таблице
 DAY_ROWS = {
     "Понедельник": slice(8, 21),
@@ -63,7 +46,6 @@ DAY_ROWS = {
     "Среда": slice(35, 49),
     "Четверг": slice(49, 63),
     "Пятница": slice(63, 77),
-    "Суббота": slice(77, 91),
 }
 
 DAYS_ORDER = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница"]
@@ -106,9 +88,13 @@ def parse_lesson(raw_subject: str) -> tuple[str, str | None, str | None]:
 
 
 def build_schedule_cache() -> dict[str, str]:
-    """Читает Excel ОДИН раз, склеивает подряд идущие одинаковые уроки в «пары»
-    и заранее рендерит готовый текст для каждого дня. Дальше бот только читает
-    этот кэш из памяти — без повторных обращений к файлу."""
+    """Читает расписание 4В из Excel без сдвига времени из-за пустых ячеек.
+
+    В таблице после первых шести уроков используются метки 7/1, 8/2,
+    затем снова 3, 4, 5, 6. Они означают слоты 7–12 соответственно.
+    Поэтому номер временного слота определяется по метке строки, а не
+    по количеству заполненных предметов.
+    """
     try:
         df = pd.read_excel(SCHEDULE_FILE, sheet_name=0, header=None)
     except FileNotFoundError:
@@ -121,44 +107,64 @@ def build_schedule_cache() -> dict[str, str]:
     cache: dict[str, str] = {}
 
     for day, rows in DAY_ROWS.items():
-        chunk = df.iloc[rows]
+        lessons: dict[int, tuple[str, str | None, str | None]] = {}
+        second_shift = False
 
-        # Сначала собираем сырой список уроков по порядку: (номер, предмет, препод, кабинет)
-        raw_lessons = []
-        lesson_no = 1
-        for _, row in chunk.iterrows():
+        for _, row in df.iloc[rows].iterrows():
+            raw_label = row.iloc[1]
+            if pd.isna(raw_label):
+                continue
+
+            label = str(raw_label).strip()
+
+            if label == "7/1":
+                slot = 7
+                second_shift = True
+            elif label == "8/2":
+                slot = 8
+                second_shift = True
+            elif label in {"1", "2", "3", "4", "5", "6"}:
+                number = int(label)
+                # После 7/1 и 8/2 метки 3–6 означают слоты 9–12.
+                slot = number + 6 if second_shift and number >= 3 else number
+            else:
+                continue
+
             cell = row.iloc[CLASS_COLUMN]
             if pd.notna(cell) and str(cell).strip() not in ("", "4В"):
-                subject, teacher, room = parse_lesson(str(cell))
-                raw_lessons.append((lesson_no, subject, teacher, room))
-                lesson_no += 1
+                lessons[slot] = parse_lesson(str(cell))
 
-        # Склеиваем два подряд идущих урока с одинаковым предметом/преподом/кабинетом в пару.
         cards = []
-        i = 0
-        while i < len(raw_lessons):
-            no, subject, teacher, room = raw_lessons[i]
-            start, _ = BELLS.get(no, (None, None))
+        slot = 1
+        while slot <= 12:
+            if slot not in lessons:
+                slot += 1
+                continue
 
-            is_pair = False
-            if i + 1 < len(raw_lessons):
-                no2, subject2, teacher2, room2 = raw_lessons[i + 1]
-                if teacher and (subject, teacher, room) == (subject2, teacher2, room2):
-                    is_pair = True
+            subject, teacher, room = lessons[slot]
+            start, end = BELLS[slot]
 
-            if is_pair:
-                _, end = BELLS.get(raw_lessons[i + 1][0], (None, None))
-                cards.append(("Пара", start, end, subject, teacher, room))
-                i += 2
-            else:
-                _, end = BELLS.get(no, (None, None))
-                cards.append(("Урок", start, end, subject, teacher, room))
-                i += 1
+            # Объединяем только два соседних временных слота.
+            if slot + 1 in lessons:
+                subject2, teacher2, room2 = lessons[slot + 1]
+                if (subject, teacher, room) == (subject2, teacher2, room2):
+                    cards.append((
+                        "Пара",
+                        start,
+                        BELLS[slot + 1][1],
+                        subject,
+                        teacher,
+                        room,
+                    ))
+                    slot += 2
+                    continue
+
+            cards.append(("Урок", start, end, subject, teacher, room))
+            slot += 1
 
         cache[day] = render_day(day, cards)
 
     return cache
-
 
 def render_day(day: str, cards: list[tuple]) -> str:
     if not cards:
@@ -194,32 +200,38 @@ def get_day_label(day: str) -> str:
     return day
 
 
-def days_keyboard() -> types.InlineKeyboardMarkup:
+def main_keyboard() -> types.InlineKeyboardMarkup:
+    """Простое главное меню: Сегодня / Завтра / Звонки и дни недели."""
     builder = InlineKeyboardBuilder()
+
     today_name = WEEKDAY_TO_DAY.get(datetime.now().weekday())
     tomorrow_name = WEEKDAY_TO_DAY.get((datetime.now().weekday() + 1) % 7)
 
-    # Верхняя строка: самые нужные кнопки.
-    if today_name:
-        builder.button(text="☀️ Сегодня", callback_data=f"day_{today_name}")
-    if tomorrow_name:
-        builder.button(text="🌙 Завтра", callback_data=f"day_{tomorrow_name}")
+    # Верхняя строка — три основные кнопки.
+    builder.button(text="☀️ Сегодня", callback_data=f"quick_today:{today_name or 'none'}")
+    builder.button(text="🌙 Завтра", callback_data=f"quick_tomorrow:{tomorrow_name or 'none'}")
     builder.button(text="🔔 Звонки", callback_data="bells")
 
-    # Ниже обычный выбор дня.
+    # Дни недели без субботы.
     for day in DAYS_ORDER:
         builder.button(text=day, callback_data=f"day_{day}")
 
-    # Верх: 3 кнопки. Дни: по 2 в ряд.
+    # 3 кнопки сверху, дни — по 2 в ряд.
     builder.adjust(3, 2, 2, 1)
     return builder.as_markup()
 
 
 def back_keyboard() -> types.InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
-    builder.button(text="🔙 Назад к расписанию", callback_data="back_to_menu")
+    builder.button(text="🔙 Назад", callback_data="back_to_menu")
     return builder.as_markup()
 
+
+def render_bells() -> str:
+    blocks = ["<b>🔔 Расписание звонков</b>"]
+    for number, (start, end) in BELLS.items():
+        blocks.append(f"<blockquote><b>{number}. {start}–{end}</b></blockquote>")
+    return "\n\n".join(blocks)
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
@@ -228,10 +240,40 @@ dp = Dispatcher()
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     await message.answer(
-        "👋 Привет! Выбери день:",
-        reply_markup=days_keyboard(),
+        "👋 <b>Расписание 4В</b>\n\nВыбери нужный раздел:",
+        reply_markup=main_keyboard(),
         parse_mode="HTML",
     )
+
+
+@dp.callback_query(F.data == "bells")
+async def process_bells(callback: types.CallbackQuery):
+    await callback.message.edit_text(
+        render_bells(), reply_markup=back_keyboard(), parse_mode="HTML"
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("quick_today:"))
+async def process_today(callback: types.CallbackQuery):
+    day = callback.data.split(":", 1)[1]
+    if day == "none":
+        text = "<b>☀️ Сегодня</b>\n\nСегодня занятий по расписанию нет."
+    else:
+        text = SCHEDULE_CACHE.get(day, "<b>☀️ Сегодня</b>\n\nСегодня занятий по расписанию нет.")
+    await callback.message.edit_text(text, reply_markup=back_keyboard(), parse_mode="HTML")
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("quick_tomorrow:"))
+async def process_tomorrow(callback: types.CallbackQuery):
+    day = callback.data.split(":", 1)[1]
+    if day == "none":
+        text = "<b>🌙 Завтра</b>\n\nЗавтра занятий по расписанию нет."
+    else:
+        text = SCHEDULE_CACHE.get(day, "<b>🌙 Завтра</b>\n\nЗавтра занятий по расписанию нет.")
+    await callback.message.edit_text(text, reply_markup=back_keyboard(), parse_mode="HTML")
+    await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("day_"))
@@ -245,21 +287,11 @@ async def process_day(callback: types.CallbackQuery):
     await callback.answer()
 
 
-@dp.callback_query(F.data == "bells")
-async def process_bells(callback: types.CallbackQuery):
-    await callback.message.edit_text(
-        BELLS_TEXT,
-        reply_markup=back_keyboard(),
-        parse_mode="HTML",
-    )
-    await callback.answer()
-
-
 @dp.callback_query(F.data == "back_to_menu")
 async def back_to_menu(callback: types.CallbackQuery):
     await callback.message.edit_text(
-        "👋 Привет! Выбери день:",
-        reply_markup=days_keyboard(),
+        "👋 <b>Расписание 4В</b>\n\nВыбери нужный раздел:",
+        reply_markup=main_keyboard(),
         parse_mode="HTML",
     )
     await callback.answer()
