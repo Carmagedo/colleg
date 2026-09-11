@@ -31,6 +31,12 @@ BELLS = {
     4: ("10:35", "11:20"),
     5: ("11:50", "12:35"),
     6: ("12:40", "13:25"),
+    7: ("13:45", "14:30"),
+    8: ("14:35", "15:20"),
+    9: ("15:25", "16:10"),
+    10: ("16:20", "17:05"),
+    11: ("17:10", "17:55"),
+    12: ("18:00", "18:45"),
 }
 
 # Блоки строк для каждого дня недели в таблице
@@ -100,22 +106,32 @@ def build_schedule_cache() -> dict[str, str]:
     for day, rows in DAY_ROWS.items():
         chunk = df.iloc[rows]
 
-        # В таблице после 6-го урока встречаются строки "7/1" и "8/2".
-        # Это обозначения второй смены, а не 7-й и 8-й уроки 4В.
-        # Поэтому для первой смены берём только номера 1-6 из колонки №.
+        # Собираем расписание по строкам Excel.
+        #
+        # В таблице после 6-го урока начинается продолжение второй смены:
+        # 7/1 и 8/2, а затем номера снова идут 3, 4, 5, 6.
+        # Это НЕ означает новый день и не означает, что после 8/2 надо
+        # начинать нумерацию заново. Для бота это последовательные слоты 1..12.
+        #
+        # Поэтому номер урока здесь определяется позицией строки в учебном дне:
+        # первые 6 строк -> 1..6, следующие 6 строк -> 7..12.
         raw_lessons = []
+        slot_no = 1
+
         for _, row in chunk.iterrows():
-            raw_no = row.iloc[1]  # колонка "№" в Excel
-
-            if raw_no not in (1, 2, 3, 4, 5, 6):
-                continue
-
             cell = row.iloc[CLASS_COLUMN]
+
             if pd.notna(cell) and str(cell).strip() not in ("", "4В"):
                 subject, teacher, room = parse_lesson(str(cell))
-                raw_lessons.append((int(raw_no), subject, teacher, room))
+                raw_lessons.append((slot_no, subject, teacher, room))
 
-        # Склеиваем два подряд идущих урока с одинаковым предметом/преподом/кабинетом в пару.
+            # Пустая ячейка всё равно занимает свой временной слот.
+            # Это критично для второй смены: например, если 8-й урок пустой,
+            # следующий "3" из Excel всё равно является 9-м слотом по времени.
+            slot_no += 1
+
+        # Склеиваем два подряд идущих непустых урока с одинаковым
+        # предметом/преподом/кабинетом в пару.
         cards = []
         i = 0
         while i < len(raw_lessons):
@@ -125,9 +141,7 @@ def build_schedule_cache() -> dict[str, str]:
             is_pair = False
             if i + 1 < len(raw_lessons):
                 no2, subject2, teacher2, room2 = raw_lessons[i + 1]
-
-                # Пара только если это действительно соседние уроки
-                # (например 1+2 или 3+4).
+                # Пара возможна только для реально соседних временных слотов.
                 if (
                     no2 == no + 1
                     and teacher
@@ -157,9 +171,7 @@ def render_day(day: str, cards: list[tuple]) -> str:
     for idx, (kind, start, end, subject, teacher, room) in enumerate(cards, start=1):
         time_range = f"{start}–{end}" if start and end else "время уточняется"
         header = f"<b>{idx}. {time_range} · {kind}</b>"
-        # Telegram Bot API не поддерживает цвет шрифта в HTML-разметке.
-        # Поэтому предмет выделяем жирным, чтобы он визуально был главным элементом карточки.
-        lines = [header, f"<b>{subject}</b>"]
+        lines = [header, subject]
         if teacher or room:
             meta = []
             if teacher:
