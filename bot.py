@@ -145,9 +145,9 @@ def build_schedule_cache() -> dict[str, str]:
 
 def render_day(day: str, cards: list[tuple]) -> str:
     if not cards:
-        return f"🎉 <b>{day}</b>\n\nУроков нет — выходной!"
+        return f"<b>{day}</b>\n\nУроков нет — выходной!"
 
-    blocks = [f"📅 <b>{day}</b>"]
+    blocks = [f"<b>{day}</b>"]
     for idx, (kind, start, end, subject, teacher, room) in enumerate(cards, start=1):
         time_range = f"{start}–{end}" if start and end else "время уточняется"
         header = f"<b>{idx}. {time_range} · {kind}</b>"
@@ -155,11 +155,13 @@ def render_day(day: str, cards: list[tuple]) -> str:
         if teacher or room:
             meta = []
             if teacher:
-                meta.append(f"👤 {teacher}")
+                meta.append(teacher)
             if room:
-                meta.append(f"🚪 {room} каб.")
-            lines.append("  ".join(meta))
-        blocks.append("\n".join(lines))
+                meta.append(f"каб. {room}")
+            lines.append(" · ".join(meta))
+        # <blockquote> рисует в Telegram отдельный блок с полосой слева — так каждый
+        # урок визуально отделён от соседних, а не сливается в сплошной список.
+        blocks.append("<blockquote>" + "\n".join(lines) + "</blockquote>")
 
     return "\n\n".join(blocks)
 
