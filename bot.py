@@ -31,12 +31,6 @@ BELLS = {
     4: ("10:35", "11:20"),
     5: ("11:50", "12:35"),
     6: ("12:40", "13:25"),
-    7: ("13:45", "14:30"),
-    8: ("14:35", "15:20"),
-    9: ("15:25", "16:10"),
-    10: ("16:20", "17:05"),
-    11: ("17:10", "17:55"),
-    12: ("18:00", "18:45"),
 }
 
 # Блоки строк для каждого дня недели в таблице
@@ -106,15 +100,20 @@ def build_schedule_cache() -> dict[str, str]:
     for day, rows in DAY_ROWS.items():
         chunk = df.iloc[rows]
 
-        # Сначала собираем сырой список уроков по порядку: (номер, предмет, препод, кабинет)
+        # В таблице после 6-го урока встречаются строки "7/1" и "8/2".
+        # Это обозначения второй смены, а не 7-й и 8-й уроки 4В.
+        # Поэтому для первой смены берём только номера 1-6 из колонки №.
         raw_lessons = []
-        lesson_no = 1
         for _, row in chunk.iterrows():
+            raw_no = row.iloc[1]  # колонка "№" в Excel
+
+            if raw_no not in (1, 2, 3, 4, 5, 6):
+                continue
+
             cell = row.iloc[CLASS_COLUMN]
             if pd.notna(cell) and str(cell).strip() not in ("", "4В"):
                 subject, teacher, room = parse_lesson(str(cell))
-                raw_lessons.append((lesson_no, subject, teacher, room))
-                lesson_no += 1
+                raw_lessons.append((int(raw_no), subject, teacher, room))
 
         # Склеиваем два подряд идущих урока с одинаковым предметом/преподом/кабинетом в пару.
         cards = []
@@ -126,7 +125,14 @@ def build_schedule_cache() -> dict[str, str]:
             is_pair = False
             if i + 1 < len(raw_lessons):
                 no2, subject2, teacher2, room2 = raw_lessons[i + 1]
-                if teacher and (subject, teacher, room) == (subject2, teacher2, room2):
+
+                # Пара только если это действительно соседние уроки
+                # (например 1+2 или 3+4).
+                if (
+                    no2 == no + 1
+                    and teacher
+                    and (subject, teacher, room) == (subject2, teacher2, room2)
+                ):
                     is_pair = True
 
             if is_pair:
@@ -151,7 +157,9 @@ def render_day(day: str, cards: list[tuple]) -> str:
     for idx, (kind, start, end, subject, teacher, room) in enumerate(cards, start=1):
         time_range = f"{start}–{end}" if start and end else "время уточняется"
         header = f"<b>{idx}. {time_range} · {kind}</b>"
-        lines = [header, subject]
+        # Telegram Bot API не поддерживает цвет шрифта в HTML-разметке.
+        # Поэтому предмет выделяем жирным, чтобы он визуально был главным элементом карточки.
+        lines = [header, f"<b>{subject}</b>"]
         if teacher or room:
             meta = []
             if teacher:
